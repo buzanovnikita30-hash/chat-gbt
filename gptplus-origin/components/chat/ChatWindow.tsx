@@ -91,6 +91,8 @@ export function ChatWindow({
   const bottomRef = useRef<HTMLDivElement>(null);
   const forceScrollRef = useRef(false);
   const lastSeenMessageIdRef = useRef<string | null>(null);
+  const lastCreatedAtRef = useRef<string | null>(null);
+  const inflightRef = useRef<AbortController | null>(null);
   const supabase = useMemo(() => createClient(), []);
   const subsSupabase = useMemo(() => tryCreateSubsBrowserClient(), []);
 
@@ -136,21 +138,27 @@ export function ChatWindow({
     return () => window.removeEventListener("keydown", onKey);
   }, [replyTo]);
 
-  const loadMessages = useCallback(async (opts?: { silent?: boolean }) => {
+  const loadMessages = useCallback(async (opts?: { silent?: boolean; full?: boolean }) => {
     const silent = opts?.silent ?? false;
     if (!silent) {
       setLoading(true);
       setError(null);
     }
+    inflightRef.current?.abort();
+    const ac = new AbortController();
+    inflightRef.current = ac;
+    const timeoutId = window.setTimeout(() => ac.abort(), 8000);
     try {
       const isSubs = siteSlug === "subs-store";
+      const after = silent && !opts?.full ? lastCreatedAtRef.current : null;
+      const afterQs = after ? `&after=${encodeURIComponent(after)}` : "";
       const url =
         isSubs && viewerIsStaff
-          ? `/api/admin/subs-store/chat/messages?thread_id=${encodeURIComponent(sessionId)}`
+          ? `/api/admin/subs-store/chat/messages?thread_id=${encodeURIComponent(sessionId)}${afterQs}`
           : isSubs
-            ? `/api/subs/chat/messages?thread_id=${encodeURIComponent(sessionId)}`
-            : `/api/chat/messages?session_id=${encodeURIComponent(sessionId)}`;
-      const res = await fetch(url, { credentials: "include" });
+            ? `/api/subs/chat/messages?thread_id=${encodeURIComponent(sessionId)}${afterQs}`
+            : `/api/chat/messages?session_id=${encodeURIComponent(sessionId)}${afterQs}`;
+      const res = await fetch(url, { credentials: "include", cache: "no-store", signal: ac.signal });
       const data = (await res.json()) as {
         messages?: ChatMessage[];
         error?: string;
@@ -166,24 +174,38 @@ export function ChatWindow({
         throw new Error(hint ?? "Ошибка загрузки");
       }
       const loadedMessages = data.messages ?? [];
+      if (silent && loadedMessages.length === 0) {
+        return;
+      }
       setMessages((current) => (silent ? mergeById(current, loadedMessages) : loadedMessages));
       if (viewerIsStaff) {
         refreshStaffNavBadges();
       }
     } catch (e: unknown) {
+      if (ac.signal.aborted) return;
       if (!silent) {
         setError(e instanceof Error ? e.message : "Ошибка загрузки сообщений");
       }
     } finally {
+      window.clearTimeout(timeoutId);
+      if (inflightRef.current === ac) inflightRef.current = null;
       if (!silent) setLoading(false);
     }
   }, [sessionId, siteSlug, viewerIsStaff, mergeById]);
 
   useEffect(() => {
     setMessages([]);
+    lastCreatedAtRef.current = null;
     void loadMessages();
     setInitialScrollDone(false);
+    return () => {
+      inflightRef.current?.abort();
+    };
   }, [loadMessages]);
+
+  useEffect(() => {
+    lastCreatedAtRef.current = messages.at(-1)?.created_at ?? lastCreatedAtRef.current;
+  }, [messages]);
 
   useEffect(() => {
     const lastMessageId = messages.at(-1)?.id ?? null;
@@ -286,7 +308,7 @@ export function ChatWindow({
           filter: `${filterColumn}=eq.${sessionId}`,
         },
         () => {
-          void loadMessages({ silent: true });
+          void loadMessages({ silent: true, full: true });
         },
       )
       .subscribe();
@@ -313,12 +335,18 @@ export function ChatWindow({
 
   /** Резерв, если Realtime не доставляет события (репликация / RLS). */
   useEffect(() => {
-    const intervalMs = siteSlug === "subs-store" ? 20_000 : 15_000;
-    const t = window.setInterval(() => {
+    const tick = () => {
       if (document.visibilityState === "visible") void loadMessages({ silent: true });
-    }, intervalMs);
-    return () => window.clearInterval(t);
-  }, [sessionId, loadMessages, siteSlug]);
+    };
+    const t = window.setInterval(tick, 3000);
+    window.addEventListener("focus", tick);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(t);
+      window.removeEventListener("focus", tick);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [sessionId, loadMessages]);
 
   const postChatMessage = useCallback(
     async (

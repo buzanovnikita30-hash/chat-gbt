@@ -98,10 +98,17 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "Нет доступа" }, { status: 403 });
   }
 
-  const { data: messages, error: msgError } = await supabaseAdmin
+  const afterRaw = req.nextUrl.searchParams.get("after")?.trim();
+  const after = afterRaw && !Number.isNaN(Date.parse(afterRaw)) ? afterRaw : null;
+
+  let msgQuery = supabaseAdmin
     .from("chat_messages")
     .select("*")
-    .eq("session_id", sessionId)
+    .eq("session_id", sessionId);
+  if (after) {
+    msgQuery = msgQuery.gt("created_at", after);
+  }
+  const { data: messages, error: msgError } = await msgQuery
     .order("created_at", { ascending: true })
     .limit(50000);
 

@@ -40,10 +40,14 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "Тред не найден" }, { status: 404 });
   }
 
-  const { data: messages, error: mErr } = await subs
-    .from("chat_messages")
-    .select("*")
-    .eq("thread_id", threadId)
+  const afterRaw = req.nextUrl.searchParams.get("after")?.trim();
+  const after = afterRaw && !Number.isNaN(Date.parse(afterRaw)) ? afterRaw : null;
+
+  let msgQuery = subs.from("chat_messages").select("*").eq("thread_id", threadId);
+  if (after) {
+    msgQuery = msgQuery.gt("created_at", after);
+  }
+  const { data: messages, error: mErr } = await msgQuery
     .order("created_at", { ascending: true })
     .limit(500);
 
@@ -51,17 +55,19 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "Не удалось загрузить сообщения" }, { status: 500 });
   }
 
-  await subs
-    .from("chat_messages")
-    .update({ read_at: new Date().toISOString() })
-    .eq("thread_id", threadId)
-    .eq("author_role", "customer")
-    .is("read_at", null);
+  if (!after || (messages ?? []).length > 0) {
+    await subs
+      .from("chat_messages")
+      .update({ read_at: new Date().toISOString() })
+      .eq("thread_id", threadId)
+      .eq("author_role", "customer")
+      .is("read_at", null);
 
-  await markStaffChatNotificationsRead(subs, {
-    entityId: threadId,
-    userId: ctx.user.id,
-  });
+    await markStaffChatNotificationsRead(subs, {
+      entityId: threadId,
+      userId: ctx.user.id,
+    });
+  }
 
   const list = (messages ?? []).map((row) => mapSubsChatMessageToChatMessage(row as Parameters<typeof mapSubsChatMessageToChatMessage>[0]));
   const byId = new Map(list.map((m) => [m.id, m]));
