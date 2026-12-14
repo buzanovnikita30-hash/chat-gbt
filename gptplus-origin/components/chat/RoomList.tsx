@@ -34,6 +34,7 @@ export function RoomList({
   const [search, setSearch] = useState("");
   const [debounced, setDebounced] = useState("");
   const roomsRef = useRef<ChatRoomListItem[]>([]);
+  const inflightRef = useRef<AbortController | null>(null);
   const supabase = useMemo(() => createClient(), []);
   const subsSupabase = useMemo(() => tryCreateSubsBrowserClient(), []);
   const accent = getSiteBySlug(siteSlug === "subs-store" ? "subs-store" : "gpt-store").primaryColor;
@@ -49,17 +50,16 @@ export function RoomList({
     const url = isSubs
       ? `/api/admin/subs-store/chat/rooms?list=1${q}`
       : `/api/chat/rooms?list=1${q}${siteSlug ? `&site=${encodeURIComponent(siteSlug)}` : ""}`;
+    inflightRef.current?.abort();
+    const ac = new AbortController();
+    inflightRef.current = ac;
+    const timeoutId = window.setTimeout(() => ac.abort(), 8000);
     try {
-      const fetchRooms = () =>
-        fetch(url, {
-          credentials: "include",
-          cache: "no-store",
-          signal:
-            typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-              ? AbortSignal.timeout(20_000)
-              : undefined,
-        });
-      const res = await fetchRooms();
+      const res = await fetch(url, {
+        credentials: "include",
+        cache: "no-store",
+        signal: ac.signal,
+      });
       if (res.ok) {
         const data = (await res.json()) as ChatRoomListItem[];
         const next = Array.isArray(data) ? data : [];
@@ -75,9 +75,14 @@ export function RoomList({
         }
       }
     } catch {
-      if (roomsRef.current.length === 0) setLoadError("Нет связи с сервером");
+      if (!ac.signal.aborted && roomsRef.current.length === 0) setLoadError("Нет связи с сервером");
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (inflightRef.current === ac) {
+        inflightRef.current = null;
+        setLoading(false);
+      }
     }
-    setLoading(false);
   }, [debounced, siteSlug]);
 
   useEffect(() => {
@@ -88,10 +93,18 @@ export function RoomList({
   }, [loadRooms]);
 
   useEffect(() => {
-    const t = window.setInterval(() => {
+    const tick = () => {
       if (document.visibilityState === "visible") void loadRooms();
-    }, 20_000);
-    return () => window.clearInterval(t);
+    };
+    const t = window.setInterval(tick, 5000);
+    window.addEventListener("focus", tick);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(t);
+      window.removeEventListener("focus", tick);
+      document.removeEventListener("visibilitychange", tick);
+      inflightRef.current?.abort();
+    };
   }, [loadRooms]);
 
   useEffect(() => {

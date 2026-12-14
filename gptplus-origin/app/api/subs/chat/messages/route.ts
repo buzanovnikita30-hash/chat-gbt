@@ -62,10 +62,14 @@ export async function GET(req: NextRequest) {
     return jsonDiagnostic(403, "Нет доступа к этому чату", "forbidden");
   }
 
-  const { data: messages, error: mErr } = await admin
-    .from("chat_messages")
-    .select("*")
-    .eq("thread_id", threadId)
+  const afterRaw = req.nextUrl.searchParams.get("after")?.trim();
+  const after = afterRaw && !Number.isNaN(Date.parse(afterRaw)) ? afterRaw : null;
+
+  let msgQuery = admin.from("chat_messages").select("*").eq("thread_id", threadId);
+  if (after) {
+    msgQuery = msgQuery.gt("created_at", after);
+  }
+  const { data: messages, error: mErr } = await msgQuery
     .order("created_at", { ascending: true })
     .limit(500);
 
@@ -79,12 +83,14 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  await admin
-    .from("chat_messages")
-    .update({ read_at: new Date().toISOString() })
-    .eq("thread_id", threadId)
-    .neq("author_role", "customer")
-    .is("read_at", null);
+  if (!after || (messages ?? []).length > 0) {
+    await admin
+      .from("chat_messages")
+      .update({ read_at: new Date().toISOString() })
+      .eq("thread_id", threadId)
+      .neq("author_role", "customer")
+      .is("read_at", null);
+  }
 
   const list = (messages ?? []).map((row) =>
     mapSubsChatMessageToChatMessage(row as Parameters<typeof mapSubsChatMessageToChatMessage>[0]),
